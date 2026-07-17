@@ -5625,66 +5625,124 @@
         // DATABASE & MIGRASI
         // ================================================================
         // ================================================================
-        // PENYIMPANAN SERVER (menggantikan Dexie/IndexedDB lokal)
-        // Semua data sekarang disimpan di server lewat REST API, supaya
-        // sinkron di semua perangkat yang login dengan akun yang sama.
+        // PENYIMPANAN LOKAL (IndexedDB) — data tersimpan permanen langsung
+        // di browser/perangkat ini, TIDAK butuh server/backend apapun.
         // Objek `db` di bawah ini sengaja dibuat dengan bentuk method yang
-        // SAMA seperti Dexie (add, bulkAdd, toArray, count, clear, delete,
-        // update, where().equals().first()) supaya seluruh kode aplikasi
-        // di bawah ini TIDAK PERLU diubah satu-persatu.
+        // SAMA seperti sebelumnya (add, bulkAdd, toArray, count, clear,
+        // delete, update, where().equals().first()) supaya seluruh kode
+        // aplikasi di bawah ini TIDAK PERLU diubah satu-persatu.
+        //
+        // PENTING: nama & versi database (IDB_NAME/IDB_VERSION) HARUS SAMA
+        // dengan yang dipakai di dashboard-kerja.html dan dashboard-laporan.html,
+        // supaya ketiga halaman berbagi data lokal yang sama persis.
         // ================================================================
         let AUTH_EXPIRED = false;
 
-        async function apiFetch(url, options = {}) {
-            const opts = Object.assign({ credentials: 'same-origin' }, options);
-            opts.headers = Object.assign({ 'Content-Type': 'application/json' }, options.headers || {});
-            const res = await fetch(url, opts);
-            if (res.status === 401) {
-                AUTH_EXPIRED = true;
-                showLoginOverlay('Sesi login berakhir, silakan login lagi.');
-                throw new Error('unauthorized');
-            }
-            if (!res.ok) {
-                let msg = 'Server error (' + res.status + ')';
-                try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) {}
-                throw new Error(msg);
-            }
-            if (res.status === 204) return null;
-            return res.json();
+        const IDB_NAME = 'GajahMas2026DB';
+        const IDB_VERSION = 1;
+        const IDB_STORES = ['sales', 'cashIncome', 'printHistory', 'trash', 'piutangNotes', 'cashNotes', 'cetakTagihanMap', 'inputHarian', 'pengeluaran'];
+
+        let _idbPromise = null;
+        function openIdb() {
+            if (_idbPromise) return _idbPromise;
+            _idbPromise = new Promise((resolve, reject) => {
+                const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+                req.onupgradeneeded = function(e) {
+                    const dbi = e.target.result;
+                    IDB_STORES.forEach(function(name) {
+                        if (!dbi.objectStoreNames.contains(name)) {
+                            dbi.createObjectStore(name, { keyPath: 'id', autoIncrement: true });
+                        }
+                    });
+                };
+                req.onsuccess = function(e) { resolve(e.target.result); };
+                req.onerror = function(e) { reject(e.target.error || new Error('Gagal membuka IndexedDB')); };
+            });
+            return _idbPromise;
         }
 
-        class ApiTable {
+        class LocalTable {
             constructor(name) { this.name = name; }
+            async _store(mode) {
+                const dbi = await openIdb();
+                return dbi.transaction(this.name, mode).objectStore(this.name);
+            }
             async add(obj) {
-                const r = await apiFetch('/api/' + this.name, { method: 'POST', body: JSON.stringify(obj) });
-                return r.id;
+                const store = await this._store('readwrite');
+                return new Promise((resolve, reject) => {
+                    const req = store.add(obj);
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => reject(req.error);
+                });
             }
             async bulkAdd(arr) {
                 if (!arr || arr.length === 0) return;
-                await apiFetch('/api/' + this.name + '/bulk', { method: 'POST', body: JSON.stringify(arr) });
+                const store = await this._store('readwrite');
+                return new Promise((resolve, reject) => {
+                    let i = 0;
+                    function next() {
+                        if (i >= arr.length) { resolve(); return; }
+                        const req = store.add(arr[i]);
+                        i++;
+                        req.onsuccess = next;
+                        req.onerror = () => reject(req.error);
+                    }
+                    next();
+                });
             }
             async toArray() {
-                return await apiFetch('/api/' + this.name);
+                const store = await this._store('readonly');
+                return new Promise((resolve, reject) => {
+                    const req = store.getAll();
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => reject(req.error);
+                });
             }
             async count() {
-                const r = await apiFetch('/api/' + this.name + '/count');
-                return r.count;
+                const store = await this._store('readonly');
+                return new Promise((resolve, reject) => {
+                    const req = store.count();
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => reject(req.error);
+                });
             }
             async clear() {
-                await apiFetch('/api/' + this.name, { method: 'DELETE' });
+                const store = await this._store('readwrite');
+                return new Promise((resolve, reject) => {
+                    const req = store.clear();
+                    req.onsuccess = () => resolve();
+                    req.onerror = () => reject(req.error);
+                });
             }
             async delete(id) {
-                await apiFetch('/api/' + this.name + '/' + id, { method: 'DELETE' });
+                const store = await this._store('readwrite');
+                return new Promise((resolve, reject) => {
+                    const req = store.delete(id);
+                    req.onsuccess = () => resolve();
+                    req.onerror = () => reject(req.error);
+                });
             }
             async update(id, changes) {
-                await apiFetch('/api/' + this.name + '/' + id, { method: 'PUT', body: JSON.stringify(changes) });
+                const store = await this._store('readwrite');
+                return new Promise((resolve, reject) => {
+                    const getReq = store.get(id);
+                    getReq.onsuccess = () => {
+                        const existing = getReq.result;
+                        if (!existing) { resolve(); return; }
+                        const updated = Object.assign({}, existing, changes, { id: id });
+                        const putReq = store.put(updated);
+                        putReq.onsuccess = () => resolve();
+                        putReq.onerror = () => reject(putReq.error);
+                    };
+                    getReq.onerror = () => reject(getReq.error);
+                });
             }
             where(field) {
                 return {
                     equals: (value) => ({
                         first: async () => {
-                            const r = await apiFetch('/api/' + this.name + '/query?field=' + encodeURIComponent(field) + '&value=' + encodeURIComponent(value));
-                            return r.length ? r[0] : undefined;
+                            const all = await this.toArray();
+                            return all.find(row => row[field] === value);
                         }
                     })
                 };
@@ -5692,17 +5750,20 @@
         }
 
         const db = {
-            sales: new ApiTable('sales'),
-            cashIncome: new ApiTable('cashIncome'),
-            printHistory: new ApiTable('printHistory'),
-            trash: new ApiTable('trash'),
-            piutangNotes: new ApiTable('piutangNotes'),
-            cashNotes: new ApiTable('cashNotes'),
-            cetakTagihanMap: new ApiTable('cetakTagihanMap'),
-            inputHarian: new ApiTable('inputHarian'),
+            sales: new LocalTable('sales'),
+            cashIncome: new LocalTable('cashIncome'),
+            printHistory: new LocalTable('printHistory'),
+            trash: new LocalTable('trash'),
+            piutangNotes: new LocalTable('piutangNotes'),
+            cashNotes: new LocalTable('cashNotes'),
+            cetakTagihanMap: new LocalTable('cetakTagihanMap'),
+            inputHarian: new LocalTable('inputHarian'),
+            pengeluaran: new LocalTable('pengeluaran'),
             version: function() { return { stores: function() { return { upgrade: function() {} }; } }; },
-            // Kompatibilitas dengan kode lama (Dexie): db.transaction('rw', db.sales, async () => {...})
-            // Server API tidak butuh transaksi eksplisit, jadi cukup jalankan callback-nya langsung.
+            // Kompatibilitas dengan kode lama: db.transaction('rw', db.sales, async () => {...})
+            // IndexedDB native tidak butuh dibungkus manual di sini, jadi cukup
+            // jalankan callback-nya langsung (masing-masing method LocalTable
+            // sudah membuka transaksinya sendiri).
             transaction: async function(mode, table, fn) {
                 return await fn();
             }
@@ -11275,42 +11336,4 @@
             const mode = document.getElementById('authMode').value;
             const username = document.getElementById('authUsername').value.trim();
             const password = document.getElementById('authPassword').value;
-            const msgEl = document.getElementById('authMsg');
-            msgEl.style.color = '#991b1b';
-            msgEl.textContent = '';
-            if (!username || !password) { msgEl.textContent = 'Isi username dan password.'; return; }
-            try {
-                const url = mode === 'register' ? '/api/auth/register' : '/api/auth/login';
-                await apiFetch(url, { method: 'POST', body: JSON.stringify({ username, password }) });
-                document.getElementById('authOverlay').style.display = 'none';
-                AUTH_EXPIRED = false;
-                startApp();
-            } catch (err) {
-                msgEl.textContent = '❌ ' + err.message;
-            }
-        }
-
-        if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-            window.addEventListener('load', function() {
-                navigator.serviceWorker.register('service-worker.js').catch(function(err) {
-                    console.warn('Service worker gagal didaftarkan:', err);
-                });
-            });
-        }
-    </script>
-
-    <div id="authOverlay" style="display:none; position:fixed; inset:0; z-index:99999; background:rgba(31,78,120,0.92); align-items:center; justify-content:center; font-family:inherit;">
-        <form id="authForm" onsubmit="handleAuthSubmit(event)" style="background:#fff; border-radius:12px; padding:32px 28px; width:90%; max-width:360px; box-shadow:0 10px 40px rgba(0,0,0,0.3);">
-            <input type="hidden" id="authMode" value="login">
-            <h2 id="authTitle" style="margin:0 0 6px; color:#1f4e78; font-size:20px;">🔒 Masuk ke GAJAH MAS 2026</h2>
-            <p style="margin:0 0 18px; color:#555; font-size:13px;">Login diperlukan supaya data hanya bisa diakses oleh tim kamu.</p>
-            <label style="display:block; font-size:13px; margin-bottom:4px; color:#333;">Username</label>
-            <input id="authUsername" type="text" autocomplete="username" required style="width:100%; padding:10px; margin-bottom:12px; border:1px solid #ccc; border-radius:6px; font-size:14px; box-sizing:border-box;">
-            <label style="display:block; font-size:13px; margin-bottom:4px; color:#333;">Password</label>
-            <input id="authPassword" type="password" autocomplete="current-password" required minlength="6" style="width:100%; padding:10px; margin-bottom:16px; border:1px solid #ccc; border-radius:6px; font-size:14px; box-sizing:border-box;">
-            <button id="authSubmitBtn" type="submit" style="width:100%; padding:11px; background:#1f4e78; color:#fff; border:none; border-radius:6px; font-size:14px; font-weight:600; cursor:pointer;">Masuk</button>
-            <div id="authMsg" style="margin-top:12px; font-size:13px; min-height:16px;"></div>
-        </form>
-    </div>
-
-</body></html>
+            const msgEl = document.getEleme
