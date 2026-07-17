@@ -5111,7 +5111,7 @@
                 // yang sama). Kalau dibuka lewat file:// terpisah, gunakan cara manual:
                 // Download Data Tampil/Semua Data lalu Import di Bank Data Penjualan.
                 // ================================================================
-                function kirimKeBankDataPenjualan() {
+                window.kirimKeBankDataPenjualan = function() {
                     if (filteredData.length === 0) {
                         showToast('Tidak ada data untuk dikirim. Cek filter Periode/Bulan.', 'error');
                         return;
